@@ -1,4 +1,7 @@
 import { createCipheriv, createDecipheriv } from "crypto";
+import { existsSync } from "fs";
+import * as path from "path";
+import { Worker } from "worker_threads";
 import {
   PATH_DATA_CAMERA,
   PATH_DATA_VIDEO,
@@ -739,6 +742,56 @@ export const decodeImage = function (p2pDid: string, data: Buffer): Buffer {
   return data;
 };
 
+const DECODE_IMAGE_WORKER_TIMEOUT = 120 * 1000;
+let decodeImageWorkerQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Runs {@link decodeV2ImageAuto} in a worker thread, one image at a time, so the
+ * seconds of synchronous CPU work it needs do not block the event loop (which
+ * would starve the P2P heartbeats and disconnect every station).
+ *
+ * Falls back to decoding on the calling thread when the compiled worker file is
+ * not available (e.g. when running from TypeScript sources) or the worker cannot
+ * be started. Resolves to null when the image cannot be decoded.
+ */
+export const decodeV2ImageAutoInWorker = function (data: Buffer): Promise<{ jpeg: Buffer } | null> {
+  const workerFile = path.join(__dirname, "decodeImageWorker.js");
+  const run = (): Promise<{ jpeg: Buffer } | null> => {
+    if (!existsSync(workerFile)) return decodeV2ImageAuto(data);
+    return new Promise((resolve) => {
+      let worker: Worker;
+      let done = false;
+      let timeout: ReturnType<typeof setTimeout> | undefined = undefined;
+      const finish = (value: { jpeg: Buffer } | null): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timeout);
+        resolve(value);
+      };
+      timeout = setTimeout(() => {
+        worker?.terminate().catch(() => undefined);
+        finish(null);
+      }, DECODE_IMAGE_WORKER_TIMEOUT);
+      try {
+        worker = new Worker(workerFile, { workerData: { data } });
+      } catch {
+        clearTimeout(timeout);
+        done = true;
+        resolve(decodeV2ImageAuto(data));
+        return;
+      }
+      worker.once("message", (message: { jpeg: Uint8Array | null }) =>
+        finish(message?.jpeg ? { jpeg: Buffer.from(message.jpeg) } : null)
+      );
+      worker.once("error", () => finish(null));
+      worker.once("exit", () => finish(null));
+    });
+  };
+  const result = decodeImageWorkerQueue.then(run, run);
+  decodeImageWorkerQueue = result.catch(() => null);
+  return result;
+};
+
 /**
  * Async variant of {@link decodeImage}. For v6 `v2_eufysecurity:` thumbnails it
  * recovers the EXACT geometry (width / height / chroma subsampling) by trial
@@ -751,7 +804,7 @@ export const decodeImage = function (p2pDid: string, data: Buffer): Buffer {
 export const decodeImageAsync = async function (p2pDid: string, data: Buffer): Promise<Buffer> {
   if (data.length >= V2_PREFIX.length && data.subarray(0, V2_PREFIX.length).toString("latin1") === V2_PREFIX) {
     try {
-      const auto = await decodeV2ImageAuto(data);
+      const auto = await decodeV2ImageAutoInWorker(data);
       if (auto) return auto.jpeg;
     } catch {
       // fall through to the synchronous fixed-geometry splice below
