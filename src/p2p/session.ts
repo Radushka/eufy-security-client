@@ -342,7 +342,12 @@ export class P2PClientProtocol extends TypedEmitter<P2PClientProtocolEvents> {
     for (let datatype = 0; datatype < 4; datatype++) {
       this.expectedSeqNo[datatype] = 0;
 
-      if (datatype === P2PDataType.VIDEO) rsaKey = getNewRSAPrivateKey(this.enableEmbeddedPKCS1Support);
+      // Keep the video RSA key for the lifetime of this session object. A camera that is still
+      // streaming when the connection is re-initialized keeps using the AES key it encrypted
+      // with the previous RSA key, so a fresh key here makes that stream undecryptable
+      // ("AES key could not be decrypted! The entire stream is discarded.").
+      if (datatype === P2PDataType.VIDEO)
+        rsaKey = this.currentMessageState?.[datatype]?.rsaKey ?? getNewRSAPrivateKey(this.enableEmbeddedPKCS1Support);
       else rsaKey = null;
 
       this.initializeMessageBuilder(datatype);
@@ -4424,7 +4429,11 @@ export class P2PClientProtocol extends TypedEmitter<P2PClientProtocolEvents> {
         this.currentMessageState[datatype].p2pStreamingTimeout = undefined;
       }
 
-      if (!this.currentMessageState[datatype].invalidStream && !this.currentMessageState[datatype].p2pStreamNotStarted)
+      // A stream that was discarded as invalid never emitted "livestream started", but the
+      // start command itself was accepted, and consumers (e.g. eufy-security-ws) already track
+      // the stream as requested from that moment. Tell them it ended; otherwise they keep it as
+      // running forever and every later start is refused with LivestreamAlreadyRunningError.
+      if (this.currentMessageState[datatype].invalidStream || !this.currentMessageState[datatype].p2pStreamNotStarted)
         this.emitStreamStopEvent(datatype);
 
       if (this.currentMessageState[datatype].queuedData.size > 0) {
